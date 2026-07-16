@@ -6,7 +6,11 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any, Dict, Literal, Optional
 
-from agent.model_metadata import fetch_endpoint_model_metadata, fetch_model_metadata
+from agent.model_metadata import (
+    fetch_endpoint_model_metadata,
+    fetch_model_metadata,
+    resolve_provider_models_catalog_url,
+)
 from utils import base_url_host_matches
 
 DEFAULT_PRICING = {"input": 0.0, "output": 0.0}
@@ -1013,10 +1017,23 @@ def get_pricing_entry(
     if route.provider == "openrouter":
         return _openrouter_pricing_entry(route)
     if route.base_url:
+        catalog_url = ""
+        try:
+            catalog_url = resolve_provider_models_catalog_url(
+                route.provider or "",
+                route.base_url,
+            )
+        except Exception:
+            catalog_url = ""
         entry = _pricing_entry_from_metadata(
-            fetch_endpoint_model_metadata(route.base_url, api_key=api_key or ""),
+            fetch_endpoint_model_metadata(
+                route.base_url,
+                api_key=api_key or "",
+                models_url=catalog_url,
+                provider=route.provider or "",
+            ),
             route.model,
-            source_url=f"{route.base_url.rstrip('/')}/models",
+            source_url=catalog_url or f"{route.base_url.rstrip('/')}/models",
             pricing_version="openai-compatible-models-api",
         )
         if entry:

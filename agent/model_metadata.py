@@ -924,16 +924,113 @@ def fetch_model_metadata(force_refresh: bool = False) -> Dict[str, Dict[str, Any
         return {}
 
 
+def _parse_openai_models_metadata_payload(payload: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    """Parse an OpenAI-style ``{data: [{id, pricing, ...}]}`` models response."""
+    cache: Dict[str, Dict[str, Any]] = {}
+    for model in payload.get("data", []):
+        if not isinstance(model, dict):
+            continue
+        model_id = model.get("id")
+        if not model_id:
+            continue
+        entry: Dict[str, Any] = {"name": model.get("name", model_id)}
+        context_length = _extract_context_length(model)
+        if context_length is not None:
+            entry["context_length"] = context_length
+        max_completion_tokens = _extract_max_completion_tokens(model)
+        if max_completion_tokens is not None:
+            entry["max_completion_tokens"] = max_completion_tokens
+        pricing = _extract_pricing(model)
+        if pricing:
+            entry["pricing"] = pricing
+        _add_model_aliases(cache, model_id, entry)
+    return cache
+
+
+def resolve_provider_models_catalog_url(
+    provider: str = "",
+    base_url: str = "",
+) -> str:
+    """Return a provider profile's explicit ``models_url`` when set.
+
+    Used so pricing / metadata can honor ``ProviderProfile.models_url`` the
+    same way the model picker already does via ``profile.fetch_models()``.
+    Empty when the provider has no profile override (callers fall back to
+    ``{base_url}/models``).
+    """
+    normalized_provider = (provider or "").strip().lower()
+    if not normalized_provider:
+        return ""
+    try:
+        from providers import get_provider_profile
+
+        profile = get_provider_profile(normalized_provider)
+        if profile and getattr(profile, "models_url", None):
+            url = str(profile.models_url).strip()
+            if url:
+                # When the user overrides base_url, prefer rewriting a default
+                # catalog that still points at the profile's stock host so the
+                # override's sibling catalog path is used when possible.
+                if base_url and profile.base_url:
+                    stock = profile.base_url.rstrip("/")
+                    override = base_url.rstrip("/")
+                    if stock and override != stock and url.startswith(stock):
+                        return override + url[len(stock) :]
+                return url
+    except Exception:
+        pass
+    return ""
+
+
 def fetch_endpoint_model_metadata(
     base_url: str,
     api_key: str = "",
     force_refresh: bool = False,
+    *,
+    models_url: str = "",
+    provider: str = "",
 ) -> Dict[str, Dict[str, Any]]:
     """Fetch model metadata from an OpenAI-compatible ``/models`` endpoint.
 
     This is used for explicit custom endpoints where hardcoded global model-name
     defaults are unreliable. Results are cached in memory per base URL.
+
+    When *models_url* is set (or resolved from a provider profile's
+    ``models_url``), that catalog URL is fetched directly instead of
+    ``{base_url}/models``. This lets plugins whose inference ``/models``
+    export is not OpenRouter-shaped still supply correct pricing metadata.
     """
+    override_url = (models_url or "").strip()
+    if not override_url:
+        override_url = resolve_provider_models_catalog_url(provider, base_url)
+
+    if override_url:
+        cache_key = override_url.rstrip("/")
+        if not force_refresh:
+            cached = _endpoint_model_metadata_cache.get(cache_key)
+            cached_at = _endpoint_model_metadata_cache_time.get(cache_key, 0)
+            if cached is not None and (time.time() - cached_at) < _ENDPOINT_MODEL_CACHE_TTL:
+                return cached
+        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        try:
+            response = requests.get(
+                override_url,
+                headers=headers,
+                timeout=(5, 10),
+                verify=_resolve_requests_verify(),
+            )
+            response.raise_for_status()
+            payload = response.json()
+            cache = _parse_openai_models_metadata_payload(payload)
+            _endpoint_model_metadata_cache[cache_key] = cache
+            _endpoint_model_metadata_cache_time[cache_key] = time.time()
+            return cache
+        except Exception as exc:
+            logger.debug("Failed to fetch model metadata from %s: %s", override_url, exc)
+            _endpoint_model_metadata_cache[cache_key] = {}
+            _endpoint_model_metadata_cache_time[cache_key] = time.time()
+            return {}
+
     normalized = _normalize_base_url(base_url)
     if not normalized or _is_openrouter_base_url(normalized):
         return {}
@@ -1013,24 +1110,7 @@ def fetch_endpoint_model_metadata(
             response = requests.get(url, headers=headers, timeout=(5, 10), verify=_resolve_requests_verify())
             response.raise_for_status()
             payload = response.json()
-            cache: Dict[str, Dict[str, Any]] = {}
-            for model in payload.get("data", []):
-                if not isinstance(model, dict):
-                    continue
-                model_id = model.get("id")
-                if not model_id:
-                    continue
-                entry: Dict[str, Any] = {"name": model.get("name", model_id)}
-                context_length = _extract_context_length(model)
-                if context_length is not None:
-                    entry["context_length"] = context_length
-                max_completion_tokens = _extract_max_completion_tokens(model)
-                if max_completion_tokens is not None:
-                    entry["max_completion_tokens"] = max_completion_tokens
-                pricing = _extract_pricing(model)
-                if pricing:
-                    entry["pricing"] = pricing
-                _add_model_aliases(cache, model_id, entry)
+            cache = _parse_openai_models_metadata_payload(payload)
 
             # If this is a llama.cpp server, query /props for actual allocated context
             is_llamacpp = any(
@@ -1072,9 +1152,17 @@ def _resolve_endpoint_context_length(
     model: str,
     base_url: str,
     api_key: str = "",
+    *,
+    provider: str = "",
 ) -> Optional[int]:
     """Resolve context length from an endpoint's live ``/models`` metadata."""
-    endpoint_metadata = fetch_endpoint_model_metadata(base_url, api_key=api_key)
+    catalog_url = resolve_provider_models_catalog_url(provider, base_url)
+    endpoint_metadata = fetch_endpoint_model_metadata(
+        base_url,
+        api_key=api_key,
+        models_url=catalog_url,
+        provider=provider,
+    )
     matched = endpoint_metadata.get(model)
     if not matched:
         if len(endpoint_metadata) == 1:
@@ -2226,7 +2314,12 @@ def get_model_context_length(
             pass  # boto3 not installed — fall through to generic resolution
 
     if provider == "novita" or (base_url and base_url_host_matches(base_url, "api.novita.ai")):
-        ctx = _resolve_endpoint_context_length(model, base_url or "https://api.novita.ai/openai/v1", api_key=api_key)
+        ctx = _resolve_endpoint_context_length(
+            model,
+            base_url or "https://api.novita.ai/openai/v1",
+            api_key=api_key,
+            provider="novita",
+        )
         if ctx is not None:
             if base_url:
                 save_context_length(model, base_url, ctx)
@@ -2238,7 +2331,9 @@ def get_model_context_length(
     # returns 128k) instead of the model's full context (400k).  models.dev
     # has the correct per-provider values and is checked at step 5+.
     if _is_custom_endpoint(base_url) and not _is_known_provider_base_url(base_url):
-        context_length = _resolve_endpoint_context_length(model, base_url, api_key=api_key)
+        context_length = _resolve_endpoint_context_length(
+            model, base_url, api_key=api_key, provider=provider or ""
+        )
         if context_length is not None:
             return context_length
         if not _is_known_provider_base_url(base_url):
@@ -2346,7 +2441,9 @@ def get_model_context_length(
     if effective_provider == "gmi" and base_url:
         # GMI exposes authoritative context_length via /models, but it is not
         # in models.dev yet. Preserve that higher-fidelity endpoint lookup.
-        ctx = _resolve_endpoint_context_length(model, base_url, api_key=api_key)
+        ctx = _resolve_endpoint_context_length(
+            model, base_url, api_key=api_key, provider="gmi"
+        )
         if ctx is not None:
             return ctx
     # 5e. Ollama native /api/show probe — runs for providers whose base_url

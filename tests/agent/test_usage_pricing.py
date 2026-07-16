@@ -209,7 +209,7 @@ def test_estimate_usage_cost_refuses_cache_pricing_without_official_cache_rate(m
 def test_custom_endpoint_models_api_pricing_is_supported(monkeypatch):
     monkeypatch.setattr(
         "agent.usage_pricing.fetch_endpoint_model_metadata",
-        lambda base_url, api_key=None: {
+        lambda base_url, api_key=None, **_kwargs: {
             "zai-org/GLM-5-TEE": {
                 "pricing": {
                     "prompt": "0.0000005",
@@ -233,8 +233,9 @@ def test_custom_endpoint_models_api_pricing_is_supported(monkeypatch):
 def test_nous_portal_pricing_preserves_vendor_prefixed_model_ids(monkeypatch):
     seen = {}
 
-    def _fake_fetch_endpoint_model_metadata(base_url, api_key=None):
+    def _fake_fetch_endpoint_model_metadata(base_url, api_key=None, **kwargs):
         seen["base_url"] = base_url
+        seen["kwargs"] = kwargs
         return {
             "openai/gpt-5.5-pro": {
                 "pricing": {
@@ -519,3 +520,61 @@ def test_deepseek_v4_flash_estimate_usage_cost():
     assert result.amount_usd is not None
     # 1M input × $0.14/M + 500K output × $0.28/M = $0.14 + $0.14 = $0.28
     assert float(result.amount_usd) == 0.28
+
+
+def test_pricing_honors_profile_models_url(monkeypatch):
+    """get_pricing_entry must pass resolved profile models_url into metadata fetch."""
+    seen = {}
+
+    from agent import usage_pricing as up
+
+    monkeypatch.setattr(
+        up,
+        "resolve_provider_models_catalog_url",
+        lambda provider, base_url="": (
+            "https://api.acme.example.com/v1/openrouter/models"
+            if provider == "acme-test"
+            else ""
+        ),
+    )
+    monkeypatch.setattr(
+        up,
+        "resolve_billing_route",
+        lambda model_name, provider=None, base_url=None: type(
+            "R",
+            (),
+            {
+                "provider": "acme-test",
+                "model": model_name,
+                "base_url": "https://api.acme.example.com/v1",
+                "billing_mode": "payg",
+            },
+        )(),
+    )
+
+    def _fake_fetch(base_url, api_key="", **kwargs):
+        seen["base_url"] = base_url
+        seen["models_url"] = kwargs.get("models_url")
+        seen["provider"] = kwargs.get("provider")
+        return {
+            "acme/small": {
+                "pricing": {
+                    "prompt": "0.000001",
+                    "completion": "0.000002",
+                }
+            }
+        }
+
+    monkeypatch.setattr(up, "fetch_endpoint_model_metadata", _fake_fetch)
+
+    entry = get_pricing_entry(
+        "acme/small",
+        provider="acme-test",
+        base_url="https://api.acme.example.com/v1",
+        api_key="k",
+    )
+
+    assert seen["models_url"] == "https://api.acme.example.com/v1/openrouter/models"
+    assert seen["provider"] == "acme-test"
+    assert float(entry.input_cost_per_million) == 1.0
+    assert float(entry.output_cost_per_million) == 2.0
